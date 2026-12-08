@@ -168,6 +168,13 @@ impl AccountIface {
         self.d.account(&self.id).ok_or_else(|| fdo::Error::UnknownObject(self.id.clone()))
     }
 
+    /// [`Daemon::folder_problem`], off the async threads: it looks at the
+    /// folder, which may be a slow mount.
+    async fn folder_problem(&self, path: &Path) -> Option<String> {
+        let (d, id, path) = (self.d.clone(), self.id.clone(), path.to_path_buf());
+        tokio::task::spawn_blocking(move || d.folder_problem(&id, &path)).await.unwrap_or(None)
+    }
+
     fn engine(&self) -> fdo::Result<Arc<od_engine::Engine>> {
         self.acct()?.engine().ok_or_else(|| failed("This account isn't syncing yet."))
     }
@@ -417,8 +424,8 @@ impl AccountIface {
     async fn set_mount_point(&self, path: String) -> fdo::Result<()> {
         let acct = self.acct()?;
         let new = std::path::PathBuf::from(&path);
-        if !new.is_absolute() {
-            return Err(fdo::Error::InvalidArgs("the folder must be an absolute path".into()));
+        if let Some(problem) = self.folder_problem(&new).await {
+            return Err(failed(problem));
         }
         let was_running = acct.engine().is_some();
         self.d.stop_account(&acct).await;
@@ -466,6 +473,11 @@ impl AccountIface {
         serde_json::to_string(&out).map_err(failed)
     }
 
+    async fn check_folder(&self, path: String) -> fdo::Result<String> {
+        self.acct()?;
+        Ok(self.folder_problem(Path::new(&path)).await.unwrap_or_default())
+    }
+
     async fn start(&self) -> fdo::Result<()> {
         let acct = self.acct()?;
         self.d.update_account(&self.id, |a| a.setup_complete = true);
@@ -477,6 +489,11 @@ impl AccountIface {
     }
 
     async fn refresh(&self) -> fdo::Result<()> {
+        let acct = self.acct()?;
+        if acct.waiting_for_keyring() {
+            self.d.retry_keyring(&acct);
+            return Ok(());
+        }
         for (e, _) in self.all_engines()? {
             e.sync_now();
         }
@@ -562,6 +579,9 @@ impl AccountIface {
     #[zbus(property)]
     async fn status_text(&self) -> String {
         let Ok(acct) = self.acct() else { return String::new() };
+        if acct.waiting_for_keyring() {
+            return "Syncing starts once it's unlocked".into();
+        }
         if !acct.cfg().setup_complete {
             return "Finish setting up your OneDrive".into();
         }

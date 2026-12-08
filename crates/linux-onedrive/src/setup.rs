@@ -460,19 +460,17 @@ impl SetupWindow {
     }
 
     fn choose_folder(&self) {
-        let dialog = gtk::FileDialog::builder().title("Choose your OneDrive folder location").modal(true).build();
+        let dialog = gtk::FileDialog::builder()
+            .title("Choose your OneDrive folder, or where to put it")
+            .modal(true)
+            .build();
         let me = self.clone();
         dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |r| {
             if let Ok(f) = r
                 && let Some(p) = f.path()
             {
-                // The OneDrive folder is created inside the chosen location.
                 let current = me.folder_row.subtitle().map(|s| s.to_string()).unwrap_or_default();
-                let base = std::path::Path::new(&current)
-                    .file_name()
-                    .map(|n| n.to_owned())
-                    .unwrap_or_else(|| "OneDrive".into());
-                me.folder_row.set_subtitle(&p.join(base).to_string_lossy());
+                me.folder_row.set_subtitle(&util::pick_folder(&p, &current).to_string_lossy());
             }
         });
     }
@@ -482,18 +480,22 @@ impl SetupWindow {
         let mount = self.folder_row.subtitle().map(|s| s.to_string()).unwrap_or_default();
         let me = self.clone();
         let od = ondemand.clone();
-        client::call(
-            async move {
-                let a = client::account(&path).await?;
-                if a.mount_point().await? != mount {
-                    a.set_mount_point(&mount).await?;
-                }
-                a.start().await
-            },
-            move |r: zbus::Result<()>| match r {
-                Ok(()) => me.nav.push(&od),
-                Err(e) => util::error_dialog(&me.window, "Couldn't set up the folder", &util::friendly(&e)),
-            },
-        );
+        let m = mount.clone();
+        util::check_folder(&self.window, &path.clone(), &mount, move || {
+            let (me, od, path, mount) = (me.clone(), od.clone(), path.clone(), m.clone());
+            client::call(
+                async move {
+                    let a = client::account(&path).await?;
+                    if a.mount_point().await? != mount {
+                        a.set_mount_point(&mount).await?;
+                    }
+                    a.start().await
+                },
+                move |r: zbus::Result<()>| match r {
+                    Ok(()) => me.nav.push(&od),
+                    Err(e) => util::error_dialog(&me.window, "Couldn't set up the folder", &util::friendly(&e)),
+                },
+            );
+        });
     }
 }

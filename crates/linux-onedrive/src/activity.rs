@@ -391,7 +391,7 @@ impl ActivityWindow {
         self.gear.set_menu_model(Some(&Self::gear_menu(model)));
         self.account_button.set_menu_model(Some(&Self::account_menu(model)));
 
-        for c in ["idle", "syncing", "paused", "offline", "error", "signin-required", "signed-out", "starting"] {
+        for c in ["idle", "syncing", "paused", "offline", "error", "signin-required", "signed-out", "starting", "locked"] {
             self.status_card.remove_css_class(&format!("state-{c}"));
         }
         self.update_picker(model, acct.as_ref());
@@ -484,6 +484,16 @@ impl ActivityWindow {
                 Some(Box::new(move || {
                     let _ = WidgetExt::activate_action(&window, "app.show-activity", None);
                     crate::dialogs::mass_delete_for_window(&window, &path);
+                })),
+            )
+        } else if a.state == "locked" {
+            (
+                "Your sign-in is kept in the login keyring, which is still locked.".into(),
+                Some("Unlock"),
+                Some(Box::new(move || {
+                    // Trying again shows the desktop's unlock prompt.
+                    let path = path.clone();
+                    client::call(async move { client::account(&path).await?.refresh().await }, |_| {});
                 })),
             )
         } else if a.state == "signin-required" {

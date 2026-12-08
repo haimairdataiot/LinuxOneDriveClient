@@ -186,8 +186,11 @@ impl App {
         }
         client::call(
             async move {
+                // One account not syncing yet doesn't hold up the others.
                 for p in paths {
-                    client::account(&p).await?.refresh().await?;
+                    if let Err(e) = client::account(&p).await?.refresh().await {
+                        tracing::warn!("sync now: {e}");
+                    }
                 }
                 Ok::<(), zbus::Error>(())
             },

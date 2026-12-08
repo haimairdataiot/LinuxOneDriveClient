@@ -27,7 +27,10 @@ Recommended extras. The package suggests them, and they're preinstalled on Ubunt
 2. Enter your email and choose **Sign In**. Microsoft's sign-in page opens inside the
    window, and you sign in there as usual (password, Authenticator app, passkey).
 3. Check where your OneDrive folder goes (default `~/OneDrive`; work or school accounts
-   use `~/OneDrive - <Organization>`) and choose **Next**.
+   use `~/OneDrive - <Organization>`) and choose **Next**. With **Change** you can also
+   pick a OneDrive folder you used before (or any empty folder): it is used as it is, as
+   long as no other account or OneDrive session is using it. If it still has files in it,
+   you're asked first, since they will be uploaded.
 4. Choose **Open My OneDrive Folder**. Done.
 
 If the sign-in page can't finish (for example with a hardware security key), use **Sign in
@@ -189,6 +192,14 @@ notes are on [GitHub](https://github.com/haimairdataiot/LinuxOneDriveClient/rele
   linux-onedrivectl update --install
   ```
   Then quit and reopen the Linux OneDrive app.
+- **"Your keyring is locked":** Linux OneDrive keeps your sign-in in the login keyring,
+  which normally opens when you log in. Sometimes it opens a few seconds after Linux
+  OneDrive starts (for example when you connect with Remote Login and that replaces a
+  session that was still running). Syncing then starts by itself as soon as the keyring
+  opens. If it stays locked, a prompt asks for your login password after a minute; you
+  can also choose **Unlock** in the window or **Sync Now** in the tray menu. Your account
+  and settings are kept meanwhile; there is no need to sign in again. (Before 0.4.1 the
+  account was left out instead, so the app looked signed out until it was restarted.)
 - **The same account appears twice** (versions before 0.3.1 could add it twice): list the
   accounts, then unlink the one whose folder you don't use. Its downloaded files are kept in
   `~/.local/share/linux-onedrive/unlinked/`.

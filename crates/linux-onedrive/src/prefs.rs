@@ -342,18 +342,22 @@ fn account_group(app: &Rc<App>, dialog: &adw::PreferencesDialog, a: &AccountView
             let Ok(f) = r else { return };
             let Some(dir) = f.path() else { return };
             let current = row.subtitle().map(|s| s.to_string()).unwrap_or_default();
-            let base =
-                std::path::Path::new(&current).file_name().map(|n| n.to_owned()).unwrap_or_else(|| "OneDrive".into());
-            let target = dir.join(base).to_string_lossy().into_owned();
-            let row = row.clone();
-            let t2 = target.clone();
-            client::call(
-                async move { client::account(&path).await?.set_mount_point(&t2).await },
-                move |r: zbus::Result<()>| match r {
-                    Ok(()) => row.set_subtitle(&target),
-                    Err(e) => util::error_dialog(&row, "Couldn't move the folder", &util::friendly(&e)),
-                },
-            );
+            let target = util::pick_folder(&dir, &current).to_string_lossy().into_owned();
+            if target == current {
+                return;
+            }
+            let (row, path) = (row.clone(), path.clone());
+            util::check_folder(&row.clone(), &path.clone(), &target.clone(), move || {
+                let (row, path, target) = (row.clone(), path.clone(), target.clone());
+                let t2 = target.clone();
+                client::call(
+                    async move { client::account(&path).await?.set_mount_point(&t2).await },
+                    move |r: zbus::Result<()>| match r {
+                        Ok(()) => row.set_subtitle(&target),
+                        Err(e) => util::error_dialog(&row, "Couldn't move the folder", &util::friendly(&e)),
+                    },
+                );
+            });
         });
     });
     folder.add_suffix(&change);

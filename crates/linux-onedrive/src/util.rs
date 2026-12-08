@@ -135,6 +135,61 @@ pub fn error_dialog(parent: &impl IsA<gtk::Widget>, heading: &str, body: &str) {
     d.present(Some(parent));
 }
 
+/// The OneDrive folder for a folder picked in a dialog: an empty folder, or
+/// one used for OneDrive before, is used as it is; in any other folder a
+/// folder named like `current` is made inside it.
+pub fn pick_folder(picked: &Path, current: &str) -> PathBuf {
+    let empty = std::fs::read_dir(picked).is_ok_and(|mut d| d.next().is_none());
+    let earlier = picked.file_name().is_some_and(|n| n.to_string_lossy().starts_with("OneDrive"));
+    if empty || earlier {
+        return picked.to_path_buf();
+    }
+    let name = Path::new(current).file_name().map(|n| n.to_owned()).unwrap_or_else(|| "OneDrive".into());
+    picked.join(name)
+}
+
+/// Check `folder` with the service for account `account`, ask before using
+/// it if it already holds files (they are added to OneDrive), then `apply`.
+pub fn check_folder(parent: &impl IsA<gtk::Widget>, account: &str, folder: &str, apply: impl Fn() + 'static) {
+    let (account, folder) = (account.to_string(), folder.to_string());
+    let path = folder.clone();
+    let parent = parent.clone().upcast::<gtk::Widget>();
+    crate::client::call(
+        async move { crate::client::account(&account).await?.check_folder(&path).await },
+        move |r: zbus::Result<String>| {
+            let problem = match r {
+                Ok(p) => p,
+                Err(e) => friendly(&e),
+            };
+            if !problem.is_empty() {
+                error_dialog(&parent, "Can\u{2019}t use this folder", &problem);
+                return;
+            }
+            let n = std::fs::read_dir(&folder).map(|d| d.count()).unwrap_or(0);
+            if n == 0 {
+                apply();
+                return;
+            }
+            let d = adw::AlertDialog::new(
+                Some("Use a folder that isn\u{2019}t empty?"),
+                Some(&format!(
+                    "{folder} has {n} item{} in it. {} uploaded to your OneDrive, and any with the same name as a file already online are kept as separate copies.",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "It will be" } else { "They will be" },
+                )),
+            );
+            d.add_responses(&[("cancel", "Cancel"), ("use", "Use Folder")]);
+            d.set_default_response(Some("cancel"));
+            d.connect_response(None, move |_, r| {
+                if r == "use" {
+                    apply();
+                }
+            });
+            d.present(Some(&parent));
+        },
+    );
+}
+
 /// Strip zbus's "org.freedesktop.DBus.Error.Failed: " prefix for display.
 pub fn friendly(e: &zbus::Error) -> String {
     match e {
@@ -151,6 +206,7 @@ pub fn status_title(state: &str) -> &'static str {
         "offline" => "You're offline",
         "error" => "Something went wrong",
         "signin-required" => "Sign in to keep syncing",
+        "locked" => "Your keyring is locked",
         _ => "Set up Linux OneDrive",
     }
 }
@@ -159,7 +215,7 @@ pub fn state_icon(state: &str) -> &'static str {
     match state {
         "idle" => "linux-onedrive-synced-symbolic",
         "syncing" | "starting" => "linux-onedrive-syncing-symbolic",
-        "paused" => "linux-onedrive-paused-symbolic",
+        "paused" | "locked" => "linux-onedrive-paused-symbolic",
         "offline" => "linux-onedrive-offline-symbolic",
         "error" => "linux-onedrive-error-symbolic",
         _ => "linux-onedrive-signedout-symbolic",

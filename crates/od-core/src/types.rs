@@ -76,7 +76,8 @@ string_enum! {
 }
 
 string_enum! {
-    /// Aggregate state of an account or of the whole daemon; drives the tray icon.
+    /// Aggregate state of an account or of the whole daemon; drives the tray
+    /// icon. "locked": waiting for the keyring holding the sign-in to be unlocked.
     SyncState {
         Idle => "idle",
         Syncing => "syncing",
@@ -86,6 +87,7 @@ string_enum! {
         SignInRequired => "signin-required",
         SignedOut => "signed-out",
         Starting => "starting",
+        Locked => "locked",
     }
 }
 
@@ -149,7 +151,7 @@ impl SyncState {
         match self {
             SyncState::Idle => "linux-onedrive-synced-symbolic",
             SyncState::Syncing | SyncState::Starting => "linux-onedrive-syncing-symbolic",
-            SyncState::Paused => "linux-onedrive-paused-symbolic",
+            SyncState::Paused | SyncState::Locked => "linux-onedrive-paused-symbolic",
             SyncState::Offline => "linux-onedrive-offline-symbolic",
             SyncState::Error => "linux-onedrive-error-symbolic",
             SyncState::SignInRequired | SyncState::SignedOut => "linux-onedrive-signedout-symbolic",
@@ -164,9 +166,10 @@ impl SyncState {
             SyncState::Syncing => 2,
             SyncState::Paused => 3,
             SyncState::Offline => 4,
-            SyncState::SignedOut => 5,
-            SyncState::SignInRequired => 6,
-            SyncState::Error => 7,
+            SyncState::Locked => 5,
+            SyncState::SignedOut => 6,
+            SyncState::SignInRequired => 7,
+            SyncState::Error => 8,
         }
     }
 }

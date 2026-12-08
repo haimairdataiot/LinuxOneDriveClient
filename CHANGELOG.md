@@ -4,6 +4,29 @@ All notable changes to Linux OneDrive. Versions follow `MAJOR.MINOR.PATCH`; each
 release is tagged `vX.Y.Z` and published on
 [GitHub](https://github.com/haimairdataiot/LinuxOneDriveClient/releases).
 
+## 0.4.1 - 2026-12-08
+
+### Fixed
+- **An account no longer disappears when the keyring is locked at login.** Logging in
+  with Remote Login while another session was still running starts a fresh, locked
+  keyring, which the login unlocks a few seconds later. If the sync service started in
+  between, it couldn't read the sign-in and left the account out, so the app looked
+  signed out until it was restarted. The account now stays, the window and tray say the
+  keyring is locked, and syncing starts by itself once the keyring is unlocked. If it
+  stays locked, the keyring's own prompt asks for the password after a minute, or when you
+  choose **Unlock** or **Sync Now**.
+- **A OneDrive folder you used before can be chosen again.** When choosing the folder (at
+  setup, or with **Change** in the settings), picking an empty folder or an earlier OneDrive
+  folder uses it as it is, instead of making a new folder inside it. It is refused only
+  while another account, a OneDrive session or another program is using it, or when it is
+  inside or around another synced folder. A folder that still has files in it is used only
+  after you confirm, since they are uploaded.
+- A second, unfinished copy of an account (left when signing in again with an older
+  version while the account wasn't loaded) is removed when the service starts.
+- A new account's suggested folder skips folders that still have files in them, instead of
+  uploading those files.
+- **Sync Now** checks every account even when one of them isn't syncing yet.
+
 ## 0.4.0 - 2026-11-09
 
 ### Added

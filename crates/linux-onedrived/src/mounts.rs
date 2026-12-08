@@ -57,6 +57,35 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `p` without "." and ".." parts or a trailing slash, for comparing paths.
+pub fn clean(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Is something mounted on `path`, or inside it, right now (another
+/// OneDrive session, a network share)? A mount left behind by a crash
+/// doesn't count: it is cleaned up before mounting.
+pub fn in_use(path: &Path) -> bool {
+    let p = clean(path);
+    let stale = std::fs::metadata(&p).err().is_some_and(|e| e.raw_os_error() == Some(libc::ENOTCONN));
+    !stale && mount_entries().iter().any(|(mp, _)| mp.starts_with(&p))
+}
+
+/// Does the folder `p` hold anything?
+pub fn has_entries(p: &Path) -> bool {
+    std::fs::read_dir(p).map(|mut d| d.next().is_some()).unwrap_or(false)
+}
+
 /// Lazily unmount (works on dead "ENOTCONN" mounts too).
 pub fn force_unmount(path: &Path) {
     let _ = Command::new("fusermount3").arg("-uz").arg(path).status();
@@ -166,6 +195,24 @@ mod tests {
     fn mountinfo_unescape() {
         assert_eq!(unescape("/home/u/OneDrive\\040-\\040Contoso"), "/home/u/OneDrive - Contoso");
         assert_eq!(unescape("/plain"), "/plain");
+    }
+
+    #[test]
+    fn paths_compare_cleanly() {
+        assert_eq!(clean(Path::new("/home/u/OneDrive/")), PathBuf::from("/home/u/OneDrive"));
+        assert_eq!(clean(Path::new("/home/u/./x/../OneDrive")), PathBuf::from("/home/u/OneDrive"));
+    }
+
+    #[test]
+    fn mounts_count_as_in_use_unless_stale() {
+        // The root has mounts inside it (/proc at least); a fresh folder has none.
+        assert!(in_use(Path::new("/")));
+        let d = tempfile::tempdir().unwrap();
+        assert!(!in_use(d.path()));
+        assert!(!has_entries(d.path()));
+        std::fs::write(d.path().join("f"), b"x").unwrap();
+        assert!(has_entries(d.path()));
+        assert!(!has_entries(&d.path().join("missing")));
     }
 
     #[test]

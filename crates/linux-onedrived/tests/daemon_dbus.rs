@@ -52,6 +52,56 @@ impl Drop for DaemonProc {
     }
 }
 
+/// Start the daemon with its own home on `bus`, against `mock`.
+fn spawn_daemon(bus: &Bus, home: &std::path::Path, mock: &MockGraph) -> DaemonProc {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_linux-onedrived"));
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("LINUX_ONEDRIVE_GRAPH_URL", mock.base_url())
+        .env("LINUX_ONEDRIVE_LOGIN_URL", mock.base_url())
+        .env("RUST_LOG", "warn")
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("JOURNAL_STREAM");
+    DaemonProc { child: cmd.spawn().expect("spawn daemon"), mount: home.join("OneDrive") }
+}
+
+/// Wait for the daemon on `conn`'s bus; its manager, uncached.
+async fn manager(conn: &zbus::Connection) -> ManagerProxy<'static> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await.unwrap();
+    wait_until("daemon on the bus", 15, || async {
+        dbus.name_has_owner(od_core::dbus::BUS_NAME.try_into().unwrap()).await.unwrap_or(false)
+    })
+    .await;
+    ManagerProxy::builder(conn).cache_properties(zbus::proxy::CacheProperties::No).build().await.unwrap()
+}
+
+async fn account(conn: &zbus::Connection, path: &str) -> AccountProxy<'static> {
+    AccountProxy::builder(conn)
+        .path(path.to_string())
+        .unwrap()
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Sign in to the mock with the embedded flow; the new account's path.
+async fn sign_in(mgr: &ManagerProxy<'_>) -> String {
+    let (url, redirect) = mgr.begin_sign_in("mock.user@example.com", "embedded").await.unwrap();
+    let state = url::Url::parse(&url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    mgr.complete_sign_in(&format!("{redirect}?code=abc&state={state}")).await.unwrap().to_string()
+}
+
+fn mounted(p: &std::path::Path) -> bool {
+    let p = p.to_str().unwrap().replace(' ', "\\040");
+    std::fs::read_to_string("/proc/self/mountinfo").unwrap().lines().any(|l| l.split(' ').nth(4) == Some(p.as_str()))
+}
+
 async fn wait_until<F, Fut>(what: &str, secs: u64, mut f: F)
 where
     F: FnMut() -> Fut,
@@ -262,4 +312,237 @@ async fn simultaneous_sign_ins_add_the_account_once() {
     assert_eq!(mgr.accounts().await.unwrap().len(), 1);
     let config = std::fs::read_to_string(home.join(".config/linux-onedrive/config.toml")).unwrap();
     assert_eq!(config.matches("[[account]]").count(), 1, "{config}");
+}
+
+/// A GNOME keyring on the test bus: the real Secret Service, with a login
+/// keyring protected by a password.
+struct Keyring {
+    child: Child,
+}
+
+impl Keyring {
+    const LOGIN: &'static str = "/org/freedesktop/secrets/collection/login";
+
+    /// `None` when gnome-keyring isn't installed.
+    fn start(bus: &Bus, home: &std::path::Path) -> Option<Keyring> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let run = home.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Creates the login keyring with the password read from stdin.
+        let mut child = Command::new("gnome-keyring-daemon")
+            .args(["--unlock", "--foreground", "--components=secrets"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_RUNTIME_DIR", &run)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        child.stdin.take().unwrap().write_all(b"test-password").unwrap();
+        Some(Keyring { child })
+    }
+
+    async fn lock(conn: &zbus::Connection) {
+        let login = zbus::zvariant::ObjectPath::try_from(Self::LOGIN).unwrap();
+        conn.call_method(
+            Some("org.freedesktop.secrets"),
+            "/org/freedesktop/secrets",
+            Some("org.freedesktop.Secret.Service"),
+            "Lock",
+            &(vec![login],),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Unlock it with the password, without a prompt, as the login does.
+    async fn unlock(conn: &zbus::Connection) {
+        use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+        let (_, session): (OwnedValue, OwnedObjectPath) = conn
+            .call_method(
+                Some("org.freedesktop.secrets"),
+                "/org/freedesktop/secrets",
+                Some("org.freedesktop.Secret.Service"),
+                "OpenSession",
+                &("plain", Value::from("")),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        let secret = (session, Vec::<u8>::new(), b"test-password".to_vec(), "text/plain");
+        conn.call_method(
+            Some("org.freedesktop.secrets"),
+            "/org/freedesktop/secrets",
+            Some("org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface"),
+            "UnlockWithMasterPassword",
+            &(ObjectPath::try_from(Self::LOGIN).unwrap(), secret),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+impl Drop for Keyring {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The service can start while the keyring is still locked (a new login
+/// replacing an old one starts a fresh, locked keyring a moment before the
+/// login unlocks it). The account stays, says it's waiting, and starts on
+/// its own once the keyring is unlocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_keyring_keeps_the_account_until_unlocked() {
+    let mock = MockGraph::start().await;
+    mock.put_file("/Documents/welcome.txt", b"hello from the cloud");
+    let tmp = tempfile::Builder::new().prefix("lod-keyring-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".config/linux-onedrive")).unwrap();
+    std::fs::write(home.join(".config/linux-onedrive/config.toml"), "[general]\nclient_id = \"00000000-test\"\n")
+        .unwrap();
+    let bus = Bus::start();
+    let Some(_keyring) = Keyring::start(&bus, &home) else {
+        eprintln!("gnome-keyring-daemon is not installed; skipping");
+        return;
+    };
+    let conn = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
+    let dbus = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
+    wait_until("keyring on the bus", 15, || async {
+        dbus.name_has_owner("org.freedesktop.secrets".try_into().unwrap()).await.unwrap_or(false)
+    })
+    .await;
+
+    let mut daemon = spawn_daemon(&bus, &home, &mock);
+    let mgr = manager(&conn).await;
+    let path = sign_in(&mgr).await;
+    let acct = account(&conn, &path).await;
+    let id = acct.id().await.unwrap();
+    assert!(
+        !home.join(".local/share/linux-onedrive/accounts").join(&id).join("token.json").exists(),
+        "the token went into the keyring"
+    );
+    acct.start().await.unwrap();
+    let mount = std::path::PathBuf::from(acct.mount_point().await.unwrap());
+    wait_until("mounted", 20, || {
+        let m = mount.clone();
+        async move { tokio::task::spawn_blocking(move || mounted(&m)).await.unwrap() }
+    })
+    .await;
+    mgr.quit().await.unwrap();
+    let _ = daemon.child.wait();
+
+    // Logged in again: the keyring is locked while the service starts.
+    Keyring::lock(&conn).await;
+    let _daemon = spawn_daemon(&bus, &home, &mock);
+    let mgr = manager(&conn).await;
+    assert_eq!(mgr.accounts().await.unwrap().len(), 1, "the account is still there");
+    let acct = account(&conn, &path).await;
+    wait_until("waiting for the keyring", 10, || async { acct.state().await.unwrap_or_default() == "locked" }).await;
+    assert_eq!(mgr.state().await.unwrap(), "locked");
+    assert!(!mounted(&mount), "nothing to show in the folder without the sign-in");
+
+    // The login unlocks it: syncing starts by itself.
+    Keyring::unlock(&conn).await;
+    let f = mount.join("Documents/welcome.txt");
+    wait_until("syncing after the unlock", 20, || {
+        let f = f.clone();
+        async move { tokio::task::spawn_blocking(move || f.exists()).await.unwrap() }
+    })
+    .await;
+    assert_ne!(acct.state().await.unwrap(), "locked");
+    let config = std::fs::read_to_string(home.join(".config/linux-onedrive/config.toml")).unwrap();
+    assert_eq!(config.matches("[[account]]").count(), 1, "{config}");
+}
+
+/// A folder used before can be used again, unless another account or a
+/// mount uses it now. A copy of an account whose setup never finished
+/// (left by versions before 0.3.1) is removed and doesn't hold its folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn earlier_folders_can_be_used_unless_in_use() {
+    let mock = MockGraph::start().await;
+    let tmp = tempfile::Builder::new().prefix("lod-folders-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/linux-onedrive");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let (other, spare) = (home.join("OneDrive - Other"), home.join("OneDrive (3)"));
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            r#"[general]
+client_id = "00000000-test"
+
+[[account]]
+id = "0000aaaa"
+email = "other@example.com"
+drive_id = "other-drive"
+drive_type = "business"
+mount_point = "{}"
+setup_complete = true
+disabled = true
+
+[[account]]
+id = "0000bbbb"
+email = "Other@Example.com"
+drive_id = "other-drive"
+drive_type = "business"
+mount_point = "{}"
+setup_complete = false
+"#,
+            other.display(),
+            spare.display()
+        ),
+    )
+    .unwrap();
+    let dup_token = home.join(".local/share/linux-onedrive/accounts/0000bbbb/token.json");
+    std::fs::create_dir_all(dup_token.parent().unwrap()).unwrap();
+    std::fs::write(&dup_token, "{}").unwrap();
+    // An earlier OneDrive folder with something left in it.
+    std::fs::create_dir_all(home.join("OneDrive")).unwrap();
+    std::fs::write(home.join("OneDrive/left-behind.txt"), b"x").unwrap();
+
+    let bus = Bus::start();
+    let _daemon = spawn_daemon(&bus, &home, &mock);
+    let conn = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
+    let mgr = manager(&conn).await;
+    assert_eq!(mgr.accounts().await.unwrap().len(), 1, "the unfinished copy is gone");
+    let config = std::fs::read_to_string(cfg_dir.join("config.toml")).unwrap();
+    assert!(!config.contains("0000bbbb"), "{config}");
+    assert!(!dup_token.exists());
+
+    let path = sign_in(&mgr).await;
+    let acct = account(&conn, &path).await;
+    // The folder with files in it isn't suggested; the next free name is.
+    let mount = home.join("OneDrive (2)");
+    assert_eq!(acct.mount_point().await.unwrap(), mount.to_str().unwrap());
+
+    let check = |p: std::path::PathBuf| {
+        let acct = acct.clone();
+        async move { acct.check_folder(p.to_str().unwrap()).await.unwrap() }
+    };
+    assert_eq!(check(mount.clone()).await, "", "its own folder");
+    assert_eq!(check(home.join("OneDrive")).await, "", "an earlier folder, even with files in it");
+    assert_eq!(check(spare.clone()).await, "", "the folder of the removed copy");
+    assert_eq!(check(home.join("Elsewhere/OneDrive")).await, "", "a new folder");
+    assert!(check(other.clone()).await.contains("already used by other@example.com"));
+    assert!(check(other.join("Sub")).await.contains("inside a folder synced by other@example.com"));
+    assert!(check(home.clone()).await.contains("contains"));
+    assert!(check(home.join(".local/share/linux-onedrive/x")).await.contains("Linux OneDrive's own data"));
+    assert!(!check(std::path::PathBuf::from("/")).await.is_empty());
+    assert!(acct.check_folder("relative/OneDrive").await.unwrap().contains("absolute"));
+
+    // Moving onto a folder in use is refused; onto an earlier one, allowed.
+    assert!(acct.set_mount_point(other.to_str().unwrap()).await.is_err());
+    acct.set_mount_point(spare.to_str().unwrap()).await.unwrap();
+    assert_eq!(acct.mount_point().await.unwrap(), spare.to_str().unwrap());
 }

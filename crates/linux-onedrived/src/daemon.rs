@@ -36,6 +36,9 @@ pub struct AccountRt {
     pub roots: Mutex<Vec<Arc<crate::roots::ExtraRoot>>>,
     /// Serialises starting and stopping roots.
     pub roots_lock: tokio::sync::Mutex<()>,
+    /// Set while the account's token waits for the keyring to be unlocked;
+    /// notifying it tries again at once, asking for the unlock prompt.
+    pub keyring_wait: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl AccountRt {
@@ -48,7 +51,13 @@ impl AccountRt {
     pub fn path(&self) -> String {
         api::account_path(&self.id)
     }
+    pub fn waiting_for_keyring(&self) -> bool {
+        self.keyring_wait.lock().unwrap().is_some()
+    }
     pub fn state(&self) -> SyncState {
+        if self.waiting_for_keyring() {
+            return SyncState::Locked;
+        }
         if !self.cfg().setup_complete {
             return SyncState::Starting;
         }
@@ -141,9 +150,32 @@ impl Daemon {
     /// Register D-Bus objects, start every configured account and the watchers.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         self.conn.object_server().at(api::MANAGER_PATH, ManagerIface { d: self.clone() }).await?;
-        let accounts = self.cfg().accounts;
         // Versions before 0.3.1 could add an account twice when two sign-ins
-        // finished together; say so, since syncing one OneDrive into two
+        // finished together, or when one signed in again while its account
+        // wasn't loaded. A copy whose setup never finished has no folder or
+        // files yet: remove it.
+        let unfinished: Vec<AccountConfig> = {
+            let all = self.cfg().accounts;
+            all.iter()
+                .filter(|a| {
+                    let id = od_graph::client::normalize_drive_id(&a.drive_id);
+                    !a.setup_complete
+                        && all.iter().any(|b| b.id != a.id && b.setup_complete && same_account(b, &id, &a.email, a.drive_type))
+                })
+                .cloned()
+                .collect()
+        };
+        for a in &unfinished {
+            tracing::info!(account = %a.id, "removing an unfinished second copy of {}", a.email);
+            secrets::delete(&a.id, false).await;
+            let _ = std::fs::remove_dir(od_core::paths::account_dir(&a.id)); // only if empty
+        }
+        if !unfinished.is_empty() {
+            self.config.lock().unwrap().accounts.retain(|a| !unfinished.iter().any(|u| u.id == a.id));
+            self.save_config();
+        }
+        let accounts = self.cfg().accounts;
+        // Two finished copies: say so, since syncing one OneDrive into two
         // folders is never what was meant.
         for (i, a) in accounts.iter().enumerate() {
             let id = od_graph::client::normalize_drive_id(&a.drive_id);
@@ -162,16 +194,7 @@ impl Daemon {
             }
         }
         for acct in self.accounts.lock().unwrap().values().cloned().collect::<Vec<_>>() {
-            if acct.cfg().setup_complete && !acct.cfg().disabled {
-                let me = self.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = me.start_account(&acct).await {
-                        tracing::error!(account = %acct.id, "cannot start account: {e:#}");
-                        *acct.error.lock().unwrap() = Some(format!("{e:#}"));
-                        me.state_changed().await;
-                    }
-                });
-            }
+            self.spawn_start(acct);
         }
         tokio::spawn(self.notifier.clone().listen());
         let me = self.clone();
@@ -185,7 +208,14 @@ impl Daemon {
 
     async fn add_account_runtime(self: &Arc<Self>, a: AccountConfig) -> anyhow::Result<Arc<AccountRt>> {
         let client_id = self.cfg().client_id().unwrap_or_default();
-        let tokens = secrets::load(&a.id).await?.unwrap_or_else(|| TokenSet {
+        // A locked keyring keeps the account, waiting for it (see
+        // `wait_for_keyring`); dropping it would look like being signed out.
+        let (tokens, locked) = match secrets::load(&a.id).await {
+            Ok(t) => (t, false),
+            Err(e) if secrets::not_ready(&e) => (None, true),
+            Err(e) => return Err(e),
+        };
+        let tokens = tokens.unwrap_or_else(|| TokenSet {
             access_token: String::new(),
             refresh_token: String::new(),
             expires_at: chrono::Utc::now(),
@@ -215,11 +245,101 @@ impl Daemon {
             error: Mutex::new(None),
             roots: Mutex::new(Vec::new()),
             roots_lock: tokio::sync::Mutex::new(()),
+            keyring_wait: Mutex::new(None),
         });
+        if locked {
+            let retry = Arc::new(tokio::sync::Notify::new());
+            *rt.keyring_wait.lock().unwrap() = Some(retry.clone());
+            tokio::spawn(self.clone().wait_for_keyring(rt.clone(), retry));
+        }
         self.conn.object_server().at(rt.path(), AccountIface { d: self.clone(), id: rt.id.clone() }).await?;
         self.accounts.lock().unwrap().insert(rt.id.clone(), rt.clone());
         self.accounts_changed().await;
         Ok(rt)
+    }
+
+    /// Load the token of an account added while the keyring was locked,
+    /// then start it. The login usually unlocks the keyring within seconds
+    /// (about 20 after a Remote Login took over a session), so this checks
+    /// quietly at first, shows the unlock prompt after a minute, and again
+    /// whenever asked to (Sync Now, or Unlock in the window). Checking goes
+    /// on while the prompt is open.
+    async fn wait_for_keyring(self: Arc<Self>, acct: Arc<AccountRt>, retry: Arc<tokio::sync::Notify>) {
+        tracing::info!(account = %acct.id, "the keyring is locked; the account starts once it is unlocked");
+        let (mut waited, mut asked) = (0, false);
+        let mut prompt = None::<secrets::UnlockPrompt>;
+        loop {
+            let open = prompt.as_ref().is_some_and(|p| p.is_open());
+            let pause = if open {
+                2
+            } else if waited < 60 {
+                5
+            } else {
+                10
+            };
+            let asked_now = tokio::select! {
+                _ = self.shutdown.cancelled() => false,
+                _ = retry.notified() => true,
+                _ = tokio::time::sleep(Duration::from_secs(pause)) => false,
+            };
+            waited += pause;
+            // Signed in again meanwhile (that starts it), unlinked, or quitting.
+            if self.shutdown.is_cancelled() || !acct.waiting_for_keyring() || self.account(&acct.id).is_none() {
+                break;
+            }
+            let loaded = secrets::load(&acct.id).await;
+            if loaded.as_ref().is_err_and(secrets::not_ready) {
+                if (asked_now || (!asked && waited >= 60)) && !open {
+                    asked = true;
+                    match secrets::UnlockPrompt::show().await {
+                        Ok(p) => prompt = p,
+                        Err(e) => tracing::warn!("cannot show the keyring's unlock prompt: {e}"),
+                    }
+                }
+                continue;
+            }
+            if acct.keyring_wait.lock().unwrap().take().is_none() {
+                break;
+            }
+            match loaded {
+                Ok(tokens) => {
+                    if let Some(t) = tokens {
+                        acct.tokens.replace(t).await;
+                    }
+                    tracing::info!(account = %acct.id, "the keyring is unlocked");
+                    self.spawn_start(acct.clone());
+                }
+                Err(e) => {
+                    tracing::error!(account = %acct.id, "cannot read the account's token: {e:#}");
+                    *acct.error.lock().unwrap() = Some(format!("Couldn't read your sign-in from the keyring: {e:#}"));
+                }
+            }
+            self.state_changed().await;
+            break;
+        }
+    }
+
+    /// Ask a waiting account to try the keyring again, with the unlock prompt.
+    pub fn retry_keyring(&self, acct: &AccountRt) {
+        if let Some(n) = acct.keyring_wait.lock().unwrap().as_ref() {
+            n.notify_one();
+        }
+    }
+
+    /// Start a set-up, enabled account in the background.
+    fn spawn_start(self: &Arc<Self>, acct: Arc<AccountRt>) {
+        let cfg = acct.cfg();
+        if !cfg.setup_complete || cfg.disabled || acct.waiting_for_keyring() {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = me.start_account(&acct).await {
+                tracing::error!(account = %acct.id, "cannot start account: {e:#}");
+                *acct.error.lock().unwrap() = Some(format!("{e:#}"));
+                me.state_changed().await;
+            }
+        });
     }
 
     pub fn account(&self, id: &str) -> Option<Arc<AccountRt>> {
@@ -248,6 +368,9 @@ impl Daemon {
     pub async fn start_account(self: &Arc<Self>, acct: &Arc<AccountRt>) -> anyhow::Result<()> {
         if acct.engine().is_some() {
             return Ok(());
+        }
+        if acct.waiting_for_keyring() {
+            anyhow::bail!("Your keyring is locked. Unlock it to start syncing.");
         }
         let a = acct.cfg();
         let account_dir = od_core::paths::account_dir(&a.id);
@@ -556,19 +679,16 @@ impl Daemon {
                         e.refresh();
                         e.local_changed();
                     }
+                    // It was waiting for the keyring: it has its token now.
+                    if acct.keyring_wait.lock().unwrap().take().is_some() {
+                        self.spawn_start(acct);
+                    }
                 }
                 None => {
                     let acct = self.add_account_runtime(cfg.clone()).await?;
-                    if cfg.setup_complete && !cfg.disabled {
-                        let me = self.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = me.start_account(&acct).await {
-                                tracing::error!(account = %acct.id, "cannot start account: {e:#}");
-                                *acct.error.lock().unwrap() = Some(format!("{e:#}"));
-                                me.state_changed().await;
-                            }
-                        });
-                    }
+                    acct.tokens.replace(tokens).await;
+                    acct.keyring_wait.lock().unwrap().take();
+                    self.spawn_start(acct);
                 }
             }
             tracing::info!(account = %cfg.id, "signed in again");
@@ -584,9 +704,10 @@ impl Daemon {
         let id = format!("{:08x}", rand_u32());
         let mut mount_point =
             od_core::paths::default_mount_point(Some(organization.as_str()).filter(|o| !o.is_empty()));
-        let used: Vec<PathBuf> = self.cfg().accounts.iter().map(|a| a.mount_point.clone()).collect();
+        // An earlier folder of that name is fine if it's empty and nothing
+        // else uses it; setup can still pick another one.
         let mut n = 2;
-        while used.contains(&mount_point) {
+        while self.folder_problem(&id, &mount_point).is_some() || mounts::has_entries(&mount_point) {
             mount_point = PathBuf::from(format!("{} ({n})", od_core::paths::default_mount_point(None).display()));
             n += 1;
         }
@@ -628,7 +749,8 @@ impl Daemon {
     pub async fn sign_out(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
         let acct = self.account(id).ok_or_else(|| anyhow!("unknown account"))?;
         self.stop_account(&acct).await;
-        secrets::delete(id).await;
+        acct.keyring_wait.lock().unwrap().take();
+        secrets::delete(id, true).await;
         let dir = od_core::paths::account_dir(id);
         if dir.exists() {
             let aside = od_core::paths::data_dir()
@@ -651,6 +773,55 @@ impl Daemon {
         self.accounts_changed().await;
         self.state_changed().await;
         Ok(())
+    }
+
+    /// Why `path` can't be the OneDrive folder of account `id`, if it
+    /// can't. A folder used before is fine as long as no other account or
+    /// program is using it now.
+    pub fn folder_problem(&self, id: &str, path: &Path) -> Option<String> {
+        if !path.is_absolute() {
+            return Some("The folder must be an absolute path.".into());
+        }
+        let path = mounts::clean(path);
+        let data = mounts::clean(&od_core::paths::data_dir());
+        if path.starts_with(&data) {
+            return Some("This folder is part of Linux OneDrive's own data. Choose another one.".into());
+        }
+        if data.starts_with(&path) {
+            return Some("This folder contains Linux OneDrive's own data. Choose another one.".into());
+        }
+        let cfg = self.cfg();
+        if cfg.account(id).is_some_and(|a| mounts::clean(&a.mount_point) == path) {
+            return None; // its own folder
+        }
+        for a in &cfg.accounts {
+            let own = a.id == id;
+            // An account whose setup never finished hasn't used its folder.
+            let main = (own || a.setup_complete).then_some(&a.mount_point);
+            for other in main.into_iter().chain(a.libraries.iter().map(|l| &l.mount_point)) {
+                let other = mounts::clean(other);
+                let whose = if own { "this account".to_string() } else { a.email.clone() };
+                if other == path {
+                    return Some(format!("This folder is already used by {whose}."));
+                }
+                if path.starts_with(&other) {
+                    return Some(format!("This folder is inside a folder synced by {whose}."));
+                }
+                if other.starts_with(&path) {
+                    return Some(format!("This folder contains a folder synced by {whose}."));
+                }
+            }
+        }
+        if mounts::in_use(&path) {
+            return Some(
+                "Another OneDrive session or program is using this folder right now. Choose another one, or stop that first."
+                    .into(),
+            );
+        }
+        if path.exists() && !path.is_dir() {
+            return Some("That's a file, not a folder.".into());
+        }
+        None
     }
 
     pub fn update_account(&self, id: &str, f: impl FnOnce(&mut AccountConfig)) {

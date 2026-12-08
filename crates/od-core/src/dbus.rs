@@ -143,12 +143,15 @@ pub trait Account {
     fn set_folder_excluded(&self, remote_path: &str, excluded: bool) -> zbus::Result<()>;
     /// JSON array of [`FolderEntry`] for the top level (or `remote_path`) of the drive.
     fn list_folders(&self, remote_path: &str) -> zbus::Result<String>;
+    /// Why `path` can't be this account's folder (another account or a
+    /// program uses it, say); empty if it can.
+    fn check_folder(&self, path: &str) -> zbus::Result<String>;
     /// Start syncing after first-run setup chose the location.
     fn start(&self) -> zbus::Result<()>;
     /// Unlink: unmount, forget tokens and local state (keeps nothing online-only).
     fn sign_out(&self) -> zbus::Result<()>;
     /// Sync now: check for remote changes at once and retry everything
-    /// waiting after a failure.
+    /// waiting after a failure (and a locked keyring, with its prompt).
     fn refresh(&self) -> zbus::Result<()>;
     /// JSON array of [`RemovedItem`]: copies of files deleted online kept on this device.
     fn list_removed(&self) -> zbus::Result<String>;
