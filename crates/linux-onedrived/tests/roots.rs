@@ -109,3 +109,47 @@ async fn shortcuts_and_libraries() {
     let locs: Vec<SyncLocation> = serde_json::from_str(&s.acct.list_locations().await.unwrap()).unwrap();
     assert!(locs.is_empty());
 }
+
+/// Files written into a shortcut's folder while the service was off (the
+/// OneDrive folder isn't mounted then, so they land in a plain folder) go
+/// into the shared folder once it is back, not into a new folder of the
+/// same name next to the shortcut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_written_under_a_shortcut_while_off_reach_the_shared_folder() {
+    let mock = MockGraph::start().await;
+    mock.set_business(true);
+    mock.add_drive("anadrive", "business", "Ana's OneDrive", None);
+    let proj = mock.mkdir_in("anadrive", "Projects");
+    mock.put_file_in("anadrive", "Projects/logs/old.log", b"old");
+    mock.add_shortcut("Projects", "anadrive", &proj);
+    let mut s = common::start(mock.clone(), |_| {}).await;
+    let link = s.mount.join("Projects");
+    let l = link.clone();
+    wait_until("the shortcut's link", 30, || {
+        let l = l.clone();
+        async move { blocking(move || std::fs::symlink_metadata(&l).is_ok_and(|m| m.file_type().is_symlink())).await }
+    })
+    .await;
+
+    s.restart(|mount| {
+        assert!(!mount.join("Projects").exists(), "unmounted: no link");
+        std::fs::create_dir_all(mount.join("Projects/logs")).unwrap();
+        std::fs::write(mount.join("Projects/logs/run.log"), b"written while off").unwrap();
+        std::fs::write(mount.join("Projects/notes.txt"), b"also").unwrap();
+    })
+    .await;
+    wait_until("the files in the shared folder", 30, || async {
+        mock.read_in("anadrive", "Projects/logs/run.log").as_deref() == Some(b"written while off".as_slice())
+            && mock.read_in("anadrive", "Projects/notes.txt").as_deref() == Some(b"also".as_slice())
+    })
+    .await;
+    assert_eq!(mock.read_in("anadrive", "Projects/logs/old.log").as_deref(), Some(b"old".as_slice()));
+    let l = link.clone();
+    assert!(blocking(move || std::fs::symlink_metadata(&l).is_ok_and(|m| m.file_type().is_symlink())).await);
+    let root: Vec<String> = blocking({
+        let m = s.mount.clone();
+        move || std::fs::read_dir(m).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    })
+    .await;
+    assert!(!root.iter().any(|n| n.starts_with("Projects") && n != "Projects"), "{root:?}");
+}

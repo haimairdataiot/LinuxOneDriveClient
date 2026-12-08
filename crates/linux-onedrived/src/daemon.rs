@@ -390,30 +390,43 @@ impl Daemon {
         engine.start();
         tokio::spawn(self.clone().forward_events(acct.clone(), engine.clone()));
         {
-            let (me, a) = (self.clone(), acct.clone());
+            let (me, acct, mp) = (self.clone(), acct.clone(), a.mount_point.clone());
             tokio::spawn(async move {
-                me.sync_shortcuts(&a).await;
-                me.start_libraries(&a).await;
-            });
-        }
-        if let Some(dir) = import {
-            let mp = a.mount_point.clone();
-            let me = self.clone();
-            tokio::task::spawn_blocking(move || match mounts::import_into(&dir, &mp) {
-                Ok(n) if n > 0 => me.rt.block_on(me.notifier.show(
-                    None,
-                    "Files added to OneDrive",
-                    &format!("{n} file(s) found in your OneDrive folder while syncing was off are being uploaded."),
-                    vec![("default", "Open folder", Action::Open(mp.clone()))],
-                    false,
-                )),
-                Ok(_) => {}
-                Err(e) => tracing::error!("importing {} failed: {e}; the files are kept there", dir.display()),
+                me.sync_shortcuts(&acct).await;
+                me.start_libraries(&acct).await;
+                // Only now: files written into a shared folder's shortcut
+                // while syncing was off must go back into that shared
+                // folder, not into a new folder of the same name.
+                if let Some(dir) = import {
+                    me.import(dir, mp).await;
+                }
             });
         }
         tracing::info!(account = %a.id, mount = %a.mount_point.display(), "account started");
         self.state_changed().await;
         Ok(())
+    }
+
+    /// Copy what was moved out of the OneDrive folder before mounting into
+    /// the mounted folder, so it gets uploaded.
+    async fn import(self: &Arc<Self>, dir: PathBuf, mp: PathBuf) {
+        let (d, m) = (dir.clone(), mp.clone());
+        match tokio::task::spawn_blocking(move || mounts::import_into(&d, &m)).await {
+            Ok(Ok(n)) if n > 0 => {
+                self.notifier
+                    .show(
+                        None,
+                        "Files added to OneDrive",
+                        &format!("{n} file(s) found in your OneDrive folder while syncing was off are being uploaded."),
+                        vec![("default", "Open folder", Action::Open(mp))],
+                        false,
+                    )
+                    .await
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::error!("importing {} failed: {e}; the files are kept there", dir.display()),
+            Err(e) => tracing::error!("importing {} failed: {e}; the files are kept there", dir.display()),
+        }
     }
 
     /// Unmount and stop an account.

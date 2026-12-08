@@ -4,6 +4,22 @@ All notable changes to Linux OneDrive. Versions follow `MAJOR.MINOR.PATCH`; each
 release is tagged `vX.Y.Z` and published on
 [GitHub](https://github.com/haimairdataiot/LinuxOneDriveClient/releases).
 
+## 0.4.2 - 2026-12-08
+
+### Fixed
+- **Files saved into a shared folder's shortcut while syncing was off now reach that
+  shared folder.** When the OneDrive folder isn't mounted (the sync service stopped, or
+  0.4.0 and older leaving an account out at login), programs can still write into it. Such
+  files are added to OneDrive when syncing starts again, but this happened before shortcuts
+  to shared folders were set up, so a path through a shortcut became a new folder of the
+  same name. That folder then hid the shortcut on this computer, and its files couldn't be
+  uploaded. Files found this way are now added after shortcuts and libraries are set up,
+  and go into folders that already exist (only a file with the same name as an existing
+  one gets another name).
+- A folder made with the same name as a shortcut to a shared folder (one that isn't shown
+  yet) is no longer taken for the shortcut: it gets another name and is uploaded as a
+  folder of its own, and the shortcut shows again.
+
 ## 0.4.1 - 2026-12-08
 
 ### Fixed

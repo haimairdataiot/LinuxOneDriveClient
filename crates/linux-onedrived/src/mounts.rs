@@ -152,13 +152,20 @@ pub fn import_into(src: &Path, mount: &Path) -> std::io::Result<usize> {
 fn copy_tree(src: &Path, dst: &Path, n: &mut usize) -> std::io::Result<()> {
     for e in std::fs::read_dir(src)?.flatten() {
         let name = e.file_name();
+        let ft = e.file_type()?;
         let mut target = dst.join(&name);
+        // A folder that is there already (a shortcut to a shared folder
+        // too) takes the files in; only a file of the same name makes ours
+        // take another name.
+        if ft.is_dir() && target.is_dir() {
+            copy_tree(&e.path(), &target, n)?;
+            continue;
+        }
         if target.exists() {
             let s = name.to_string_lossy();
             let alt = od_core::names::conflict_name(&s, &od_core::hostname(), 1);
             target = dst.join(alt);
         }
-        let ft = e.file_type()?;
         if ft.is_dir() {
             std::fs::create_dir_all(&target)?;
             copy_tree(&e.path(), &target, n)?;
@@ -230,5 +237,31 @@ mod tests {
         assert_eq!(import_into(&moved, &mp).unwrap(), 1);
         assert!(mp.join("stray.txt").exists() && !moved.exists());
         assert!(!is_mounted(&mp));
+    }
+
+    #[test]
+    fn import_merges_into_existing_folders_and_shortcuts() {
+        let d = tempfile::tempdir().unwrap();
+        let (mp, imp, shared) = (d.path().join("OneDrive"), d.path().join("data"), d.path().join("shared"));
+        std::fs::create_dir_all(mp.join("Documents")).unwrap();
+        std::fs::create_dir_all(shared.join("Logs")).unwrap();
+        std::fs::write(mp.join("Documents/a.txt"), b"online").unwrap();
+        // A shortcut to a shared folder shows as a link to its own mount.
+        std::os::unix::fs::symlink(&shared, mp.join("Team")).unwrap();
+        let src = imp.join("import-1");
+        std::fs::create_dir_all(src.join("Documents")).unwrap();
+        std::fs::create_dir_all(src.join("Team/Logs")).unwrap();
+        std::fs::write(src.join("Documents/a.txt"), b"local").unwrap();
+        std::fs::write(src.join("Documents/b.txt"), b"new").unwrap();
+        std::fs::write(src.join("Team/Logs/run.log"), b"log").unwrap();
+        assert_eq!(import_into(&src, &mp).unwrap(), 3);
+        // Merged, not "Documents-host" or a second "Team".
+        assert_eq!(std::fs::read(mp.join("Documents/a.txt")).unwrap(), b"online");
+        assert_eq!(std::fs::read(mp.join("Documents/b.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(shared.join("Logs/run.log")).unwrap(), b"log");
+        let names: Vec<String> =
+            std::fs::read_dir(mp.join("Documents")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(names.len(), 3, "the clashing file is kept under another name: {names:?}");
+        assert_eq!(std::fs::read_dir(&mp).unwrap().count(), 2);
     }
 }

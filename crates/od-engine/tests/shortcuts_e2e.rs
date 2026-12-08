@@ -90,6 +90,41 @@ async fn shortcut_shows_as_link_and_syncs_through_its_own_engine() {
     assert!(main.engine.shortcuts().is_empty());
 }
 
+/// A folder made where a shortcut isn't shown yet (its shared folder not
+/// mounted) clashes with the shortcut online. It must not be taken for the
+/// shortcut: it gets another name and is uploaded as a folder of its own,
+/// and the shortcut and the shared folder stay as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_named_like_a_hidden_shortcut_gets_another_name() {
+    let mock = od_mockgraph::MockGraph::start().await;
+    mock.add_drive("friend01", "personal", "Friend's OneDrive", None);
+    let trip = mock.mkdir_in("friend01", "Trip");
+    mock.put_file_in("friend01", "Trip/plan.txt", b"day 1");
+    let main = Harness::start_with(mock.clone(), None, |_| {}).await;
+    let shortcut = mock.add_shortcut("Trip", "friend01", &trip);
+    main.engine.pull_once().await.unwrap();
+    assert_eq!(main.engine.shortcuts().len(), 1);
+
+    let dir = main.path("Trip");
+    fs(move || {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"bring a map").unwrap();
+    })
+    .await;
+    let renamed = od_core::names::conflict_name("Trip", "testhost", 1);
+    let (m, r) = (mock.clone(), renamed.clone());
+    wait_for("the folder uploaded under another name", 20, move || {
+        m.read(&format!("/{r}/notes.txt")).as_deref() == Some(b"bring a map".as_slice())
+    })
+    .await;
+    assert!(mock.exists("/Trip"), "the shortcut is still there");
+    assert!(mock.state.lock().unwrap().items[&shortcut].remote.is_some());
+    assert!(mock.read_in("friend01", "Trip/notes.txt").is_none(), "nothing went into the shared folder");
+    assert_eq!(main.engine.shortcuts().len(), 1);
+    let p = main.path(&renamed);
+    fs(move || assert!(p.join("notes.txt").exists())).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn business_shared_folder_syncs_by_listing() {
     let mock = od_mockgraph::MockGraph::start().await;

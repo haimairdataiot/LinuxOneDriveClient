@@ -162,6 +162,13 @@ impl Engine {
             Ok(it) => it,
             Err(e) if e.is_name_conflict() => {
                 let existing = self.graph.child_by_name(parent_id, &item.name).await?;
+                if existing.remote_item.is_some() {
+                    // A shortcut to someone's shared folder has this name. It
+                    // is no folder of this drive to put things in: ours takes
+                    // another name, and the shortcut can show again.
+                    self.rename_new_folder(item, "a shortcut to a shared folder has this name online")?;
+                    return Ok(false);
+                }
                 if !existing.is_folder() {
                     // A file online has this name: let the next pull rename ours.
                     self.pull_wake.notify_one();
@@ -175,6 +182,26 @@ impl Engine {
         store::set_remote(&c, item.ino, &RemoteState::from_item(&created))?;
         store::clear_error(&c, item.ino)?;
         Ok(true)
+    }
+
+    /// Give a folder not yet uploaded a free name next to it.
+    fn rename_new_folder(&self, item: &Item, reason: &str) -> EngineResult<()> {
+        let parent = item.parent_ino.unwrap_or(ROOT_INO);
+        let new_name = {
+            let c = self.store.lock();
+            let new_name = crate::engine::unique_name(&c, parent, &item.name, &self.cfg().hostname)?;
+            store::set_name_parent(&c, item.ino, parent, &new_name)?;
+            store::log_decision(&c, "conflict-rename", Some(item.ino), None, &new_name, reason)?;
+            new_name
+        };
+        tracing::warn!(from = %item.name, to = %new_name, "{reason}; the folder made here was renamed");
+        self.invalidate(vec![
+            Inval::Entry { parent, name: item.name.clone() },
+            Inval::Entry { parent, name: new_name },
+            Inval::Inode { ino: parent },
+        ]);
+        self.rebuild_links();
+        Ok(())
     }
 
     async fn push_move(&self, item: &Item, parent_id: &str) -> EngineResult<bool> {
