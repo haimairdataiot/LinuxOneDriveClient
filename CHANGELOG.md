@@ -4,6 +4,16 @@ All notable changes to Linux OneDrive. Versions follow `MAJOR.MINOR.PATCH`; each
 release is tagged `vX.Y.Z` and published on
 [GitHub](https://github.com/haimairdataiot/LinuxOneDriveClient/releases).
 
+## 0.4.3 - 2026-12-28
+
+### Fixed
+- **Signing in again after a password change resumes syncing at once.** A password change
+  ends the sign-in on every computer, and Linux OneDrive asks you to sign in again. That
+  sign-in worked, but syncing stayed stopped (still showing "Sign in to keep syncing")
+  until the service was restarted or the computer rebooted. It now resumes right away,
+  for shortcuts to shared folders and libraries too, and changes made meanwhile are
+  uploaded. The "Sign in to keep syncing" notification is taken back once you're signed in.
+
 ## 0.4.2 - 2026-12-08
 
 ### Fixed

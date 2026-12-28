@@ -778,6 +778,13 @@ impl Engine {
         self.refresh();
     }
 
+    /// Signed in again after the session expired (a password change, say):
+    /// everything that stopped for it resumes at once.
+    pub fn signed_in_again(&self) {
+        self.set_auth_required(false);
+        self.sync_now();
+    }
+
     // ------------------------------------------------------------ startup checks
 
     /// The content directory must still be on the device recorded at setup

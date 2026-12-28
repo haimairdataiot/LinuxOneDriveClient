@@ -200,6 +200,14 @@ notes are on [GitHub](https://github.com/haimairdataiot/LinuxOneDriveClient/rele
   can also choose **Unlock** in the window or **Sync Now** in the tray menu. Your account
   and settings are kept meanwhile; there is no need to sign in again. (Before 0.4.1 the
   account was left out instead, so the app looked signed out until it was restarted.)
+- **"Sign in to keep syncing" after you changed your Microsoft password:** Microsoft ends
+  every existing sign-in when the password changes, so each computer asks you to sign in
+  again within about an hour (when its current access runs out). Choose **Sign in** in the
+  notification, **Sign In** in the window, or run `linux-onedrivectl login`, and sign in
+  with the new password. The account, its folder and settings are kept, and syncing picks
+  up where it stopped; anything you changed meanwhile is uploaded then. **Sync Now** can't
+  renew a sign-in. (In 0.4.2 and older, syncing only resumed after the service was
+  restarted or the computer rebooted.)
 - **The same account appears twice** (versions before 0.3.1 could add it twice): list the
   accounts, then unlink the one whose folder you don't use. Its downloaded files are kept in
   `~/.local/share/linux-onedrive/unlinked/`.

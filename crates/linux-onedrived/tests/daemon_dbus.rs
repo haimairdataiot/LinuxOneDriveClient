@@ -546,3 +546,52 @@ setup_complete = false
     acct.set_mount_point(spare.to_str().unwrap()).await.unwrap();
     assert_eq!(acct.mount_point().await.unwrap(), spare.to_str().unwrap());
 }
+
+/// A password change ends the session; signing in again resumes syncing at
+/// once, without restarting the service, and takes back its notification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signing_in_again_after_a_password_change_resumes_syncing() {
+    let mock = MockGraph::start().await;
+    mock.put_file("/Documents/welcome.txt", b"hello");
+    let tmp = tempfile::Builder::new().prefix("lod-daemon-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".config/linux-onedrive")).unwrap();
+    std::fs::write(
+        home.join(".config/linux-onedrive/config.toml"),
+        "[general]\nclient_id = \"00000000-test\"\npoll_interval_secs = 15\n",
+    )
+    .unwrap();
+    let bus = Bus::start();
+    let _daemon = spawn_daemon(&bus, &home, &mock);
+    let conn = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
+    let mgr = manager(&conn).await;
+    let path = sign_in(&mgr).await;
+    let acct = account(&conn, &path).await;
+    acct.start().await.unwrap();
+    let mount = std::path::PathBuf::from(acct.mount_point().await.unwrap());
+    let exists = |p: std::path::PathBuf| async move { tokio::task::spawn_blocking(move || p.exists()).await.unwrap() };
+    wait_until("remote file visible", 20, || exists(mount.join("Documents/welcome.txt"))).await;
+    wait_until("idle", 20, || async { acct.state().await.unwrap() == "idle" }).await;
+
+    mock.change_password();
+    acct.refresh().await.unwrap();
+    wait_until("sign-in required", 20, || async { acct.state().await.unwrap() == "signin-required" }).await;
+
+    // Made while the session was over: waits, then goes up after the sign-in.
+    let f = mount.join("Documents/while-signed-out.txt");
+    tokio::task::spawn_blocking(move || std::fs::write(f, b"kept")).await.unwrap().unwrap();
+    mock.put_file("/Documents/from-the-web.txt", b"new online");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(mock.read("/Documents/while-signed-out.txt"), None);
+
+    assert_eq!(sign_in(&mgr).await, path, "the same account, signed in again");
+    wait_until("syncing again", 20, || async { acct.state().await.unwrap() == "idle" }).await;
+    let m = mock.clone();
+    wait_until("upload after the sign-in", 20, || {
+        let m = m.clone();
+        async move { m.read("/Documents/while-signed-out.txt").as_deref() == Some(&b"kept"[..]) }
+    })
+    .await;
+    wait_until("remote change after the sign-in", 20, || exists(mount.join("Documents/from-the-web.txt"))).await;
+    assert_eq!(mgr.accounts().await.unwrap().len(), 1);
+}

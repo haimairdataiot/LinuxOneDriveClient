@@ -26,6 +26,8 @@ trait Notifications {
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
 
+    fn close_notification(&self, id: u32) -> zbus::Result<()>;
+
     #[zbus(signal)]
     fn action_invoked(&self, id: u32, action_key: String) -> zbus::Result<()>;
 
@@ -93,6 +95,16 @@ impl Notifier {
                 a.insert(id, actions.into_iter().map(|(k, _, act)| (k.to_string(), act)).collect());
             }
             Err(e) => tracing::debug!("notification failed: {e}"),
+        }
+    }
+
+    /// Take back the notification shown with `key`, if it's still up.
+    pub async fn close(&self, key: &str) {
+        let Some(p) = &self.proxy else { return };
+        let Some(id) = self.by_key.lock().unwrap().remove(key) else { return };
+        self.actions.lock().unwrap().remove(&id);
+        if let Err(e) = p.close_notification(id).await {
+            tracing::debug!("closing a notification failed: {e}");
         }
     }
 

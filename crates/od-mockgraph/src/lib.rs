@@ -153,6 +153,8 @@ pub struct DriveState {
     /// Offer delta on folders of business drives (SharePoint Online does;
     /// older services and national clouds only offer it on the root).
     pub business_folder_delta: bool,
+    /// Bumped by a password change: tokens issued before it stop working.
+    pub token_generation: u32,
     /// The "latest release" the update check sees (GitHub releases API).
     pub release: Option<MockRelease>,
     /// Requests whose path ends like this are answered this many
@@ -178,6 +180,15 @@ pub struct MockRelease {
 }
 
 impl DriveState {
+    /// The access and refresh tokens valid now (the first ones are the
+    /// fixed ones tests use directly).
+    fn tokens(&self) -> (String, String) {
+        match self.token_generation {
+            0 => (VALID_TOKEN.to_string(), "mock-refresh-token".to_string()),
+            n => (format!("{VALID_TOKEN}-{n}"), format!("mock-refresh-token-{n}")),
+        }
+    }
+
     fn new() -> Self {
         let now = Utc::now();
         let mut items = HashMap::new();
@@ -221,6 +232,7 @@ impl DriveState {
             user_name: "Mock User".into(),
             user_email: "mock.user@example.com".into(),
             business_folder_delta: false,
+            token_generation: 0,
             release: None,
             latency: Vec::new(),
             delta_held_at: None,
@@ -825,6 +837,12 @@ impl MockGraph {
         self.state.lock().unwrap().faults.clear();
     }
 
+    /// The user changed their password: the access and refresh tokens handed
+    /// out so far are refused (as AADSTS50173) until they sign in again.
+    pub fn change_password(&self) {
+        self.state.lock().unwrap().token_generation += 1;
+    }
+
     /// Invalidate all outstanding delta tokens (next delta call gets 410).
     pub fn expire_delta_tokens(&self) {
         let mut s = self.state.lock().unwrap();
@@ -951,9 +969,23 @@ async fn handle(
     if method == Method::GET && path.ends_with("/oauth2/nativeclient") {
         return (StatusCode::OK, "Signed in").into_response();
     }
-    // Any code / refresh token yields valid tokens.
+    // Any code, or the latest refresh token, yields valid tokens.
     if method == Method::POST && path.ends_with("/oauth2/v2.0/token") {
         use base64::Engine as _;
+        let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+        let (access, refresh) = s.tokens();
+        if form.get("grant_type").map(String::as_str) == Some("refresh_token")
+            && form.get("refresh_token") != Some(&refresh)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({
+                    "error": "invalid_grant",
+                    "error_description": "AADSTS50173: The provided grant has expired due to it being revoked, a fresh auth token is needed. The user might have changed or reset their password.",
+                })),
+            )
+                .into_response();
+        }
         let claims = serde_json::json!({
             "tid": "9188040d-6c67-4c5b-b112-36a304b66dad",
             "name": s.user_name,
@@ -964,8 +996,8 @@ async fn handle(
             "token_type": "Bearer",
             "scope": "Files.ReadWrite.All User.Read offline_access",
             "expires_in": 3600,
-            "access_token": VALID_TOKEN,
-            "refresh_token": "mock-refresh-token",
+            "access_token": access,
+            "refresh_token": refresh,
             "id_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
         }));
     }
@@ -1041,10 +1073,11 @@ async fn handle(
         return upload_session_request(&mut s, &method, token, &headers, body);
     }
 
+    let access = s.tokens().0;
     let authorized = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == format!("Bearer {VALID_TOKEN}"));
+        .is_some_and(|v| v == format!("Bearer {access}"));
     if !authorized {
         return err(StatusCode::UNAUTHORIZED, "InvalidAuthenticationToken", "bad token");
     }

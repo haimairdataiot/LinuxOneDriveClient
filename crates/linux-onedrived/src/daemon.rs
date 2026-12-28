@@ -688,9 +688,15 @@ impl Daemon {
             match self.account(&cfg.id) {
                 Some(acct) => {
                     acct.tokens.replace(tokens).await;
-                    if let Some(e) = acct.engine() {
-                        e.refresh();
-                        e.local_changed();
+                    // Its folder, shortcuts and libraries stopped when the
+                    // old session ran out: they resume now, no restart needed.
+                    let engines: Vec<_> = acct
+                        .engine()
+                        .into_iter()
+                        .chain(acct.roots.lock().unwrap().iter().map(|r| r.engine.clone()))
+                        .collect();
+                    for e in engines {
+                        e.signed_in_again();
                     }
                     // It was waiting for the keyring: it has its token now.
                     if acct.keyring_wait.lock().unwrap().take().is_some() {
@@ -705,6 +711,7 @@ impl Daemon {
                 }
             }
             tracing::info!(account = %cfg.id, "signed in again");
+            self.notifier.close(&format!("auth-{}", cfg.id)).await;
             self.state_changed().await;
             return Ok(cfg.id);
         }
